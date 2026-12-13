@@ -1,0 +1,367 @@
+plugins {
+	id 'net.fabricmc.fabric-loom' version '1.17-SNAPSHOT'
+	id 'maven-publish'
+}
+
+version = project.mod_version + "-" + minecraft_version
+group = project.maven_group
+
+base {
+	archivesName = project.archives_base_name
+}
+
+repositories {
+	maven { url = 'https://maven.aliyun.com/repository/public' }
+	// Add repositories to retrieve artifacts from in here.
+	// You should only use this when depending on other mods because
+	// Loom adds the essential maven repositories to download Minecraft and libraries from automatically.
+	// See https://docs.gradle.org/current/userguide/declaring_repositories.html
+	// for more information about repositories.
+	exclusiveContent {
+		forRepository {
+			maven {
+				name = "Modrinth"
+				url = "https://api.modrinth.com/maven"
+			}
+		}
+		filter {
+			includeGroup "maven.modrinth"
+		}
+	}
+
+	maven {
+		name = "Gegy"
+		url = "https://maven.gegy.dev/"
+	}
+}
+
+loom {
+    splitEnvironmentSourceSets()
+
+	mods {
+		"bbs" {
+			sourceSet sourceSets.main
+		}
+	}
+
+	/* AW 接线（2026-12 实测）：此处必须是 official 命名空间文件。指向 named 的 bbs.accesswidener 会让 loom 直接失败：
+	 * "Failed to process jar ... Expected official namespace for access widener entry, found: named"。
+	 * 现状 bbs.aw.min 只有一行头部、零条目。有效性探针结果：仅 RenderType.create 实际被放宽，
+	 * RenderSetup.pipeline/textures/useLightmap 均不可访问，LivingEntity.activeItemStack 已不存在（死条目）。
+	 * 结论：不要把新方案建立在 AW 上；需要包内访问时改用本包反射/构造替代。 */
+	accessWidenerPath.set(getRootProject().file("src/main/resources/bbs.aw.min"))
+
+	runs {
+		client {
+			// An exception thrown every frame (e.g. from a render path) gets recompiled by HotSpot
+			// into a pre-allocated throw with NO stack trace, so the log shows a bare
+			// "java.lang.NullPointerException" and the cause is unfindable. Keep traces in dev.
+			vmArg "-XX:-OmitStackTraceInFastThrow"
+			// local debugging: boot straight into a generated world (world copied from runServer)
+			programArgs "--quickPlaySingleplayer", "testworld"
+		}
+	}
+}
+
+/* Windows Java can fail to connect its selector's Unix-domain socket in the user temp
+ * directory (PipeImpl: Invalid argument: connect). Keep these short-lived sockets local
+ * to the development checkout; this also covers the integrated server started by the client. */
+tasks.named('runClient', JavaExec) {
+	if (System.getProperty('os.name').startsWith('Windows')) {
+		def socketDir = layout.projectDirectory.dir('.gradle/sockets').asFile
+		systemProperty 'jdk.net.unixdomain.tmpdir', socketDir.absolutePath
+		doFirst {
+			socketDir.mkdirs()
+		}
+	}
+}
+
+dependencies {
+	// To change the versions see the gradle.properties file
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+
+	// Fabric API. This is technically optional, but you probably want it anyway.
+	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+	compileOnly "org.lwjgl:lwjgl-glfw:3.4.3"
+	clientCompileOnly "org.lwjgl:lwjgl-glfw:3.4.3"
+
+	/* NanoVG: the film editor surfaces in the reference (ui/film/**Nano*, ui/framework/nano) are
+	 * written against NanoVG and cannot be ported without it. Bundled rather than assumed — the
+	 * platform natives are included so a player does not need them on the classpath. */
+	implementation include("org.lwjgl:lwjgl-nanovg:3.4.3")
+	implementation include("org.lwjgl:lwjgl-nanovg:3.4.3:natives-linux")
+	implementation include("org.lwjgl:lwjgl-nanovg:3.4.3:natives-macos")
+	implementation include("org.lwjgl:lwjgl-nanovg:3.4.3:natives-macos-arm64")
+	implementation include("org.lwjgl:lwjgl-nanovg:3.4.3:natives-windows")
+	
+	// Uncomment the following line to enable the deprecated Fabric API modules.
+	// These are included in the Fabric API production distribution and allow you to update your mod to the latest modules at a later more convenient time.
+
+	// implementation "net.fabricmc.fabric-api:fabric-api-deprecated:${project.fabric_version}"
+	// Sodium/Iris on the dev (runClient) classpath. Code-level integration is currently
+	// decoupled (BBSRendering keeps iris/sodium = false), so these are present for runtime
+	// testing and to enable re-coupling shader-mod compat later. Pinned to the known-good
+	// 1.21.11 pairing (Iris 1.10.7 declares Sodium 0.8.7 as its required dependency).
+	/* runtime removed: Sodium 0.9.3 declares `breaks iris <=1.12.0` and the Iris on this
+	 * classpath is 1.11.7, so Fabric aborts resolution before mixins. Compile-only is enough
+	 * for the port (BBSRendering keeps its iris/sodium flags false); re-add as modRuntimeOnly
+	 * together with a compatible Iris when the renderer actually needs them. */
+	compileOnly "maven.modrinth:sodium:mc26.3-0.9.3-fabric"
+	compileOnly "maven.modrinth:iris:1.11.7+26.3-fabric"
+
+	// Iris needs jcpp + glsl-transformer at RUNTIME for shaderpack compile. In the Loom dev
+	// (runClient) env, Iris's nested JiJ copies are NOT put on the classpath, so we declare
+	// them explicitly — pinned to the EXACT versions Iris 1.10.7 bundles (glsl-transformer
+	// 3.0.0-pre3 + jcpp 1.4.14) to avoid a version clash. (The old 2.0.0-pre13 lacked
+	// ParsingCacheStrategy.TWO_TIER and crashed Iris.)
+	implementation "org.anarres:jcpp:1.4.14"
+	implementation "io.github.douira:glsl-transformer:3.0.0-pre3"
+}
+
+processResources {
+	inputs.property "version", project.version
+
+	filesMatching("fabric.mod.json") {
+		expand "version": project.version
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = 21
+}
+
+// src/test holds manual sanity mains (no JUnit); they are compiled, not discovered as tests.
+test {
+	failOnNoDiscoveredTests = false
+}
+
+/* Removed: `formRenderRecoveryTest`, `migrationTest` and `anchorInterpolationTest`.
+ *
+ * They were JavaExec "sanity mains" over src/test (FormRenderRecoveryTest, StableIdsMigrationTest,
+ * AnchorInterpolationTest) plus two `check` wirings. src/test is gone from this tree, so every one of
+ * them died at `ClassNotFoundException` on a class that no longer exists -- and because `check`
+ * depended on them, `gradlew build` could never go green, which is the same as having no CI at all.
+ * They are deleted rather than `-x`-ed so that a red build means source breakage again. If those
+ * sanity checks come back, they need a source set and a class to run, not a task pointing at a name.
+ */
+
+java {
+	// Loom will automatically attach sourcesJar to a RemapSourcesJar task and to the "build" task
+	// if it is present.
+	// If you remove this line, sources will not be generated.
+	withSourcesJar()
+
+	sourceCompatibility = JavaVersion.VERSION_21
+	targetCompatibility = JavaVersion.VERSION_21
+}
+
+jar {
+	from("LICENSE") {
+		rename { "${it}_${project.base.archivesName.get()}"}
+	}
+}
+
+// configure the maven publication
+publishing {
+	publications {
+		mavenJava(MavenPublication) {
+			/* The project's name has a space in it, and Maven coordinates can't, so the
+			 * artifact id is taken from the archives name instead of the default. */
+			artifactId = project.base.archivesName.get()
+
+			from components.java
+		}
+	}
+
+	// See https://docs.gradle.org/current/userguide/publishing_maven.html for information on how to set up publishing.
+	repositories {
+		// Add repositories to publish to here.
+		// Notice: This block does NOT have the same function as the block in the top level.
+		// The repositories here will be used for publishing your artifact, not for
+		// retrieving dependencies.
+	}
+}
+
+/* Addon API snapshot.
+ *
+ * The API's promise is only as good as the ability to notice it being broken, and nothing about a
+ * Java signature says "an addon depends on this". So the whole public surface of
+ * mchorse.bbs_mod.api is dumped into api/bbs-api.txt, which lives in the repository: a change to
+ * it shows up in the diff of the commit that made it, and an accidental one is caught by apiCheck
+ * before it ever reaches an addon. See ADDONS.md. */
+def apiSnapshotFile = rootProject.file("api/bbs-api.txt")
+
+def collectApiSignatures = {
+	def dirs = []
+
+	dirs.addAll(sourceSets.main.output.classesDirs.files)
+	dirs.addAll(sourceSets.client.output.classesDirs.files)
+
+	/* javap rather than a bytecode library: it comes with the JDK that is already running the
+	 * build, and Gradle 9 took Project.exec away, so this is plain ProcessBuilder. */
+	def javap = new File(new File(System.getProperty("java.home"), "bin"), "javap")
+	def entries = [:]
+
+	dirs.findAll { it.exists() }.each { dir ->
+		def root = new File(dir, "mchorse/bbs_mod/api")
+
+		if (!root.exists()) {
+			return
+		}
+
+		def names = []
+
+		root.eachFileRecurse { file ->
+			if (file.name.endsWith(".class")) {
+				names << dir.toPath().relativize(file.toPath()).toString()
+					.replace(File.separator, "/")
+					.replaceAll(/\.class$/, "")
+					.replace("/", ".")
+			}
+		}
+
+		if (names.isEmpty()) {
+			return
+		}
+
+		def process = new ProcessBuilder([javap.absolutePath, "-protected", "-classpath", dir.absolutePath] + names.sort())
+			.redirectErrorStream(true)
+			.start()
+		def output = process.inputStream.getText("UTF-8")
+
+		if (process.waitFor() != 0) {
+			throw new GradleException("javap failed while reading the addon API:\n" + output)
+		}
+
+		def header = null
+		def members = null
+
+		output.eachLine { line ->
+			def trimmed = line.trim()
+
+			if (trimmed.isEmpty() || trimmed.startsWith("Compiled from")) {
+				return
+			}
+
+			if (trimmed == "}") {
+				if (header != null) {
+					entries.put(header, members.sort())
+				}
+
+				header = null
+				members = null
+			}
+			else if (header == null) {
+				header = trimmed
+				members = []
+			}
+			else {
+				members << trimmed
+			}
+		}
+	}
+
+	def builder = new StringBuilder()
+
+	entries.keySet().sort().each { key ->
+		builder.append(key).append("\n")
+		entries.get(key).each { member -> builder.append("    ").append(member).append("\n") }
+		builder.append("}\n\n")
+	}
+
+	return builder.toString()
+}
+
+tasks.register("apiDump") {
+	group = "verification"
+	description = "Writes the signatures of the addon API into api/bbs-api.txt."
+
+	dependsOn tasks.named("classes"), tasks.named("clientClasses")
+
+	doLast {
+		apiSnapshotFile.parentFile.mkdirs()
+		apiSnapshotFile.setText(collectApiSignatures(), "UTF-8")
+
+		logger.lifecycle("Addon API snapshot written to ${apiSnapshotFile}")
+	}
+}
+
+tasks.register("apiCheck") {
+	group = "verification"
+	description = "Fails when the addon API drifts from the snapshot in api/bbs-api.txt."
+
+	dependsOn tasks.named("classes"), tasks.named("clientClasses")
+
+	doLast {
+		def current = collectApiSignatures()
+
+		if (!apiSnapshotFile.exists()) {
+			throw new GradleException("There is no addon API snapshot at ${apiSnapshotFile}. Run `gradlew apiDump` and commit it.")
+		}
+
+		def stored = apiSnapshotFile.getText("UTF-8").replace("\r\n", "\n")
+
+		if (stored != current) {
+			throw new GradleException("The addon API no longer matches api/bbs-api.txt. If the change is intended, run `gradlew apiDump` and commit the snapshot along with it; if it is not, this is an addon-breaking change that slipped in.")
+		}
+	}
+}
+
+// Mixin targets are strings: javac never sees them, and with no refmap the name must be
+// literally correct in the official namespace. A missing target is an InvalidInjectionException
+// at class load (crash before the main menu); a changed return type silently breaks the callback.
+// tools/check-mixin-targets.py verifies both against the real client jar, so it runs with the
+// other verification steps instead of being rediscovered by a 240 s runClient crash.
+def pythonForChecks = ['python3', 'python'].find { exe ->
+	try {
+		def proc = new ProcessBuilder(exe, '--version').redirectErrorStream(true).start()
+		proc.inputStream.text
+		proc.waitFor() == 0
+	} catch (Exception ignored) {
+		false
+	}
+}
+
+def checkMixinTargets = tasks.register("checkMixinTargets", Exec) {
+	group = "verification"
+	description = "Statically check every @Inject/@Redirect/... target against the 26.3 client jar."
+	dependsOn tasks.named("clientClasses")
+	onlyIf { pythonForChecks != null }
+	// javap comes from the JVM running Gradle; CI images keep the JDK off PATH, which made the
+	// task exit 2 with FileNotFoundError: javap.
+	def checkJavap = new File(System.getProperty("java.home"), "bin/javap").absolutePath
+	// The checker defaults to ~/.gradle; this build runs with GRADLE_USER_HOME=/tmp/gh, so the
+	// loom cache that actually holds minecraft-client.jar has to be passed in explicitly.
+	def loomJar = new File(gradle.gradleUserHomeDir,
+						"caches/fabric-loom/26.3/minecraft-client.jar").absolutePath
+	def checkArgs = ["tools/check-mixin-targets.py", "--jar", loomJar,
+						"--javap", checkJavap,
+						"--report", "build/mixin-targets.md"]
+	// -PmixinStrict turns the advisory list into a red build. Off by default so a port in
+	// progress can still package a jar; flip it in CI once the table is empty.
+	if (project.hasProperty("mixinStrict")) {
+		checkArgs << "--strict"
+	}
+	commandLine([pythonForChecks ?: 'python3'] + checkArgs)
+}
+
+tasks.named("build") {
+	dependsOn tasks.named("apiCheck")
+	dependsOn checkMixinTargets
+}
+
+/* Removed: the `addonApiChecks` source set, `addonApiCheckJar`, the `addonApiCheck` loom run and the
+ * `runAddonApiCheck` / `addonApiCheck` tasks.
+ *
+ * They compiled src/addonApiChecks into a throwaway mod jar and booted a real Fabric client to run the
+ * checks. That source set is not in this tree either, so the jar came out empty and the run died
+ * inside Minecraft startup -- a second reason `build` could not pass. The `apiDump` / `apiCheck` pair
+ * above stays: it enforces the same addon API surface statically, from the compiled classes, without a
+ * game window. Re-adding the runtime checks means re-adding their sources and their Gradle run config
+ * together, as one unit.
+ */
+
+tasks.withType(JavaCompile).configureEach {
+	options.compilerArgs.addAll(["-Xmaxerrs", "100000"])
+}

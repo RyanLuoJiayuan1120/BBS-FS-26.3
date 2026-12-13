@@ -1,0 +1,207 @@
+package mchorse.bbs_mod.client.renderer;
+
+import net.minecraft.util.ARGB;
+import mchorse.bbs_mod.client.renderer.Tesselator;
+import com.mojang.blaze3d.vertex.MeshData;
+import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
+import net.minecraft.client.renderer.entity.EntityRenderer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.levelgen.Column;
+import net.minecraft.resources.Identifier;
+import net.minecraft.core.BlockPos;
+
+import mchorse.bbs_mod.forms.CustomVertexConsumerProvider;
+import mchorse.bbs_mod.forms.FormUtilsClient;
+import net.minecraft.world.level.block.RenderShape;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.texture.OverlayTexture;
+import mchorse.bbs_mod.client.renderer.LightTexture;
+import net.minecraft.client.renderer.SubmitNodeCollector;
+import net.minecraft.client.renderer.rendertype.RenderTypes;
+import com.mojang.blaze3d.vertex.VertexConsumer;
+import net.minecraft.client.renderer.entity.state.EntityRenderState;
+import net.minecraft.client.multiplayer.ClientLevel;
+import com.mojang.blaze3d.vertex.PoseStack;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.util.Mth;
+import net.minecraft.world.phys.shapes.VoxelShape;
+import net.minecraft.world.level.chunk.LevelChunk;
+import org.joml.Matrix4f;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Entity-style ground shadows for BBS-owned renderables (film replays, model blocks), ported
+ * onto the 1.21.5+ render-state pipeline.
+ *
+ * <p>Vanilla 1.21.1 exposed {@code EntityRenderDispatcher#renderShadow}, which BBS used to call
+ * with a fake actor entity. The render-state rewrite removed it: shadows are now recorded as
+ * {@link EntityRenderState.ShadowPiece}s (built in {@code EntityRenderer#updateShadow} /
+ * {@code addShadowPiece}) and drawn by {@code ShadowPiecesCommandRenderer} through the command
+ * queue. This class mirrors both halves, byte-for-byte in math, so BBS callers can either submit
+ * the pieces to a queue (model-block path) or draw them immediately (film's AFTER_ENTITIES
+ * context, where BBS's whole form pipeline is immediate).
+ */
+public class FormShadows
+{
+    private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger("BBS/form-shadow");
+
+    private static long SHADOW_CALLS;
+
+    /**
+     * Build the shadow pieces under ({@code x}, {@code y}, {@code z}) — the vanilla
+     * {@code updateShadow}/{@code addShadowPiece} logic: scan the column region beneath the
+     * position, keep full-cube lit blocks, fade the alpha with camera distance, depth below
+     * the entity and sky brightness.
+     */
+    public static List<EntityRenderState.ShadowPiece> buildPieces(ClientLevel world, double x, double y, double z, float radius, float opacity, double squaredDistanceToCamera)
+    {
+        List<EntityRenderState.ShadowPiece> pieces = new ArrayList<>();
+
+        if (!Minecraft.getInstance().options.entityShadows().get())
+        {
+            return pieces;
+        }
+
+        radius = Math.min(radius, 32F);
+
+        float alpha = (float) ((1D - squaredDistanceToCamera / 256D) * opacity);
+
+        if (radius <= 0F || alpha <= 0F)
+        {
+            return pieces;
+        }
+
+        int minX = Mth.floor(x - radius);
+        int maxX = Mth.floor(x + radius);
+        int minZ = Mth.floor(z - radius);
+        int maxZ = Mth.floor(z + radius);
+        /* Column depth: 1.21.11 vanilla scans min(alpha / 0.5 - 1, radius) blocks down, which goes
+         * NEGATIVE once the camera is past ~11 blocks (alpha < 0.5) — minY climbs above maxY, the
+         * loop never runs and the shadow vanishes entirely. That is fine for vanilla's near-camera
+         * mobs but kills film shadows: the editor's orbit camera routinely sits 12-20 blocks out.
+         * Use the 1.21.1 depth, min(alpha / 0.5, radius) — no "- 1" — which stays positive for as
+         * long as the distance fade itself does (alpha hits 0 at 16 blocks either way). */
+        int minY = Mth.floor(y - Math.min(alpha / 0.5F, radius));
+        int maxY = Mth.floor(y);
+
+        BlockPos.MutableBlockPos mutable = new BlockPos.MutableBlockPos();
+
+        for (int bx = minX; bx <= maxX; bx++)
+        {
+            for (int bz = minZ; bz <= maxZ; bz++)
+            {
+                LevelChunk chunk = world.getChunk(bx >> 4, bz >> 4);
+
+                for (int by = maxY; by >= minY; by--)
+                {
+                    addPiece(pieces, world, chunk, mutable.set(bx, by, bz), x, y, z, alpha);
+                }
+            }
+        }
+
+        long calls = ++SHADOW_CALLS;
+
+        if (calls == 1L || calls % 200L == 0L)
+        {
+            /* Sanity check for the 26.3 port: pieces==0 on every call means the shadow chain is
+             * broken again (light gate, shape, or provider), and that is invisible in-game. */
+            LOGGER.info("[form-shadow] pieces={} radius={} alpha={}", pieces.size(), radius, alpha);
+        }
+
+        return pieces;
+    }
+
+    /** One vanilla {@code addShadowPiece}: block-under checks + per-piece alpha. */
+    private static void addPiece(List<EntityRenderState.ShadowPiece> pieces, ClientLevel world, LevelChunk chunk, BlockPos.MutableBlockPos pos, double x, double y, double z, float alpha)
+    {
+        float pieceAlpha = alpha - (float) (y - pos.getY()) * 0.5F;
+
+        BlockPos down = pos.below();
+        BlockState state = chunk.getBlockState(down);
+
+        if (state.getRenderShape() == RenderShape.INVISIBLE)
+        {
+            return;
+        }
+
+        int light = world.getLightEngine().getRawBrightness(down, 0);
+
+        if (light <= 3)
+        {
+            return;
+        }
+
+        if (!state.canOcclude() /* 原 isFullCube: 26.3 无该方法; 阴影遮挡语义对应 canOcclude(), 碰撞形状未验 */)
+        {
+            return;
+        }
+
+        VoxelShape shape = state.getShape(world, down);
+
+        if (shape.isEmpty())
+        {
+            return;
+        }
+
+        /* 26.3 没有 LightTexture.getBrightness(dimension, packedLight) 了; 直接用原版
+         * addShadowPiece 的语义: 亮度因子取该方块位置的原始光照(0..15)归一到 0..1。 */
+        float brightness = Mth.clamp(pieceAlpha * 0.5F * (light / 15F), 0F, 1F);
+
+        pieces.add(new EntityRenderState.ShadowPiece((float) (pos.getX() - x), (float) (pos.getY() - y), (float) (pos.getZ() - z), shape, brightness));
+    }
+
+    /**
+     * Draw the pieces immediately through the entity-shadow layer — the same quads
+     * {@code ShadowPiecesCommandRenderer} emits, for contexts with no command queue
+     * (the film's immediate AFTER_ENTITIES rendering).
+     */
+    public static void drawImmediate(PoseStack matrices, List<EntityRenderState.ShadowPiece> pieces, float radius)
+    {
+        if (pieces.isEmpty())
+        {
+            return;
+        }
+
+        /* Route through BBS's immediate provider — the same path every other vanilla-layer draw in
+         * the film's AFTER_ENTITIES context takes (name tags etc.) — instead of a bare Tesselator
+         * whose MeshData lifecycle we would own. consumers.draw() ends the batch properly. */
+        CustomVertexConsumerProvider consumers = FormUtilsClient.getProvider();
+        VertexConsumer builder = consumers.getBuffer(RenderTypes.entityShadow(net.minecraft.resources.Identifier.withDefaultNamespace("textures/misc/shadow.png")));
+        Matrix4f matrix = matrices.last().pose();
+
+        for (EntityRenderState.ShadowPiece piece : pieces)
+        {
+            /* 26.3: getBoundingBox() -> bounds(), and the piece already carries the offset it
+             * was built with (relativeX/Y/Z, world-minus-entity) instead of being re-centred here. */
+            AABB box = piece.shapeBelow().bounds();
+
+            float x1 = piece.relativeX() + (float) box.minX;
+            float x2 = piece.relativeX() + (float) box.maxX;
+            float y1 = piece.relativeY() + (float) box.minY;
+            float z1 = piece.relativeZ() + (float) box.minZ;
+            float z2 = piece.relativeZ() + (float) box.maxZ;
+            float u1 = -x1 / 2F / radius + 0.5F;
+            float u2 = -x2 / 2F / radius + 0.5F;
+            float v1 = -z1 / 2F / radius + 0.5F;
+            float v2 = -z2 / 2F / radius + 0.5F;
+            /* 26.3: ColorHelper is gone; ARGB.white(alpha) is the same premultiplied white. */
+            int color = ARGB.white(piece.alpha());
+
+            vertex(builder, matrix, color, x1, y1, z1, u1, v1);
+            vertex(builder, matrix, color, x1, y1, z2, u1, v2);
+            vertex(builder, matrix, color, x2, y1, z2, u2, v2);
+            vertex(builder, matrix, color, x2, y1, z1, u2, v1);
+        }
+
+        consumers.draw();
+    }
+
+    private static void vertex(VertexConsumer builder, Matrix4f matrix, int color, float x, float y, float z, float u, float v)
+    {
+        builder.addVertex(matrix, x, y, z).setColor(color).setUv(u, v).setOverlay(OverlayTexture.NO_OVERLAY).setLight(15728880).setNormal(0F, 1F, 0F);
+    }
+}

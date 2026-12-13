@@ -1,0 +1,597 @@
+package mchorse.bbs_mod.ui.framework.elements.utils;
+
+import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
+import com.mojang.renderpearl.api.commands.RenderPass;
+
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.multiplayer.chat.report.Report;
+import net.minecraft.client.renderer.entity.layers.RenderLayer;
+import net.minecraft.client.renderer.rendertype.RenderType;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.renderer.SubmitNodeCollector;
+import net.minecraft.client.renderer.state.gui.GuiRenderState;
+import net.minecraft.world.entity.monster.breeze.Slide;
+import net.minecraft.world.level.levelgen.structure.templatesystem.rule.blockentity.Clear;
+
+import com.mojang.renderpearl.api.GpuFormat;
+
+import mchorse.bbs_mod.graphics.Draw;
+import mchorse.bbs_mod.graphics.InverseView;
+import mchorse.bbs_mod.client.BBSRendering;
+import com.mojang.logging.LogUtils;
+import mchorse.bbs_mod.ui.framework.elements.input.drag.TransformSpace;
+import mchorse.bbs_mod.camera.Camera;
+import org.slf4j.Logger;
+
+import java.util.HashSet;
+import java.util.Set;
+
+import mchorse.bbs_mod.BBSSettings;
+import mchorse.bbs_mod.camera.OrbitCamera;
+import mchorse.bbs_mod.forms.QueueDispatch;
+import mchorse.bbs_mod.forms.entities.IEntity;
+import mchorse.bbs_mod.forms.renderers.FormRenderingContext;
+import mchorse.bbs_mod.forms.entities.StubEntity;
+import mchorse.bbs_mod.graphics.window.Window;
+import mchorse.bbs_mod.ui.framework.UIContext;
+import mchorse.bbs_mod.ui.framework.elements.utils.vorschau.VorschauGitterZustand;
+import mchorse.bbs_mod.ui.framework.elements.UIElement;
+import mchorse.bbs_mod.utils.MathUtils;
+import mchorse.bbs_mod.utils.MatrixStackUtils;
+import mchorse.bbs_mod.utils.colors.Colors;
+import mchorse.bbs_mod.utils.interps.Lerps;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.vertex.VertexFormat;
+import net.minecraft.client.Minecraft;
+import com.mojang.blaze3d.vertex.BufferBuilder;
+import com.mojang.blaze3d.platform.Lighting;
+import mchorse.bbs_mod.client.renderer.Tesselator;
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
+import com.mojang.blaze3d.vertex.PoseStack;
+import org.joml.Intersectiond;
+import org.joml.Matrix3d;
+import org.joml.Matrix3f;
+import org.joml.Matrix4f;
+import org.joml.Vector2f;
+import org.joml.Vector3d;
+import org.joml.Vector3f;
+
+import java.nio.ByteBuffer;
+
+import net.minecraft.client.model.Model;
+/**
+ * Model renderer GUI element
+ *
+ * This base class can be used for full screen model viewer.
+ *
+ * <p>It is flown the way the film's orbit is flown, and for the same reason the two exist at
+ * all: the left button swings the view around what is being looked at, the middle one (or Shift
+ * with the left) slides it along the plane of the screen, the wheel closes in by a share of the
+ * distance rather than by a fixed step, and what is drawn chases where the input has put it
+ * instead of snapping there. Everything one learns in the film viewport is worth the same in a
+ * preview.</p>
+ */
+public abstract class UIModelRenderer extends UIElement
+{
+    private static final Logger LOGGER = LogUtils.getLogger();
+
+    private static Vector3d vec = new Vector3d();
+    private static Matrix3d mat = new Matrix3d();
+
+    /** As far as the view may be tipped: straight up and down is where the maths gives out. */
+    private static final float PITCH_LIMIT = MathUtils.PI * 0.5F - 0.01F;
+
+    private static final float MIN_DISTANCE = 0.5F;
+    private static final float MAX_DISTANCE = 256F;
+
+    /** How much of the distance one notch of the wheel eats; Ctrl takes a bigger bite. */
+    private static final float ZOOM_STEP = 0.1F;
+    private static final float ZOOM_STEP_FAST = 0.22F;
+
+    protected IEntity entity = new StubEntity();
+
+    protected int timer;
+    protected int dragging;
+
+    public Camera camera = new Camera();
+
+    public Vector3f pos = new Vector3f();
+    /**
+     * Whether the ground grid goes over the picture-in-picture path.
+     *
+     * The reference keeps this switch and leaves it ON: the immediate draw it replaced was
+     * invisible for the same reason as the model (an immediately opened pass is painted before
+     * the whole GUI). The switch stays because the blit rect was once measured to exceed the
+     * renderer's texture after a window resize, and a crash on the user's machine weighs more
+     * than a missing grid.
+     */
+    private static final boolean GITTER_UEBER_BILD_IM_BILD = true;
+
+    public boolean grid = true;
+
+    /* What the input drives, and - in pos, camera.rotation and distance - what is drawn chasing it */
+    private final Vector2f targetRotation = new Vector2f();
+    private final Vector3f targetPos = new Vector3f();
+    private float distance;
+    private float targetDistance;
+
+    /** Bounded {@code [BBS-CAM]} budget, see OrbitCamera#smoothingLogs. */
+    private int smoothingLogs;
+
+    private Vector3d cachedPlaneIntersection = new Vector3d();
+    private Vector3f cachedPos = new Vector3f();
+    private Camera cachedCamera = new Camera();
+    private Vector3d plane = new Vector3d();
+    private float lastX;
+    private float lastY;
+
+    private long tick;
+    private Matrix4f transform = new Matrix4f();
+
+    protected int viewportW;
+    protected int viewportH;
+
+    public UIModelRenderer()
+    {
+        super();
+
+        this.reset();
+    }
+
+    public void setTransform(Matrix4f transform)
+    {
+        this.transform = transform;
+    }
+
+    /**
+     * The orthonormal axes of the frame the preview is actually drawn in &mdash;
+     * what {@link TransformSpace#GLOBAL}
+     * means for anything rendered here. {@link #transform} is multiplied onto the
+     * stack before the model AND before the grid ({@link #renderModel}), so it is
+     * that frame, not the camera's, that reads as "the world" to the user: the
+     * floor grid turns with it. Identity in a plain preview, so GLOBAL stays the
+     * flat scene axes there; the model block's immersive editing sets it to the
+     * BLOCK's own transform, and then GLOBAL follows the block the way the film's
+     * follows the replay. Scale is divided out &mdash; these are directions, and
+     * a scaled block must not stretch the gizmo's frame.
+     */
+    public Matrix3f getSceneAxes()
+    {
+        return MatrixStackUtils.stripScale(this.transform).get3x3(new Matrix3f());
+    }
+
+    /**
+     * Lift a matrix out of the previewed form's own frame into the frame the
+     * preview is drawn in &mdash; i.e. apply {@link #transform}, exactly as
+     * {@link #renderModel} does before the model reaches the stack.
+     *
+     * <p>The gizmo needs this because its two halves are recovered from
+     * different places: the drawn origin and axes come back out of the RENDER
+     * matrix (so they already carry the transform), while the drag's Jacobian
+     * and rotation axes are SAMPLED from the editor's own bone matrices (which
+     * do not). With a plain preview the transform is the identity and the two
+     * agree by accident; inside a rotated model block they would disagree by
+     * the block's rotation, and every drag would run off the handles. Scale is
+     * deliberately kept &mdash; a Jacobian must map local units to the scene's
+     * real distances.
+     */
+    public Matrix4f toSceneMatrix(Matrix4f matrix)
+    {
+        return new Matrix4f(this.transform).mul(matrix);
+    }
+
+    public void setRotation(float yaw, float pitch)
+    {
+        this.targetRotation.set(MathUtils.clamp(MathUtils.toRad(pitch), -PITCH_LIMIT, PITCH_LIMIT), MathUtils.toRad(yaw));
+        this.camera.rotation.x = this.targetRotation.x;
+        this.camera.rotation.y = this.targetRotation.y;
+    }
+
+    public void setPosition(float x, float y, float z)
+    {
+        this.pos.set(x, y, z);
+        this.targetPos.set(x, y, z);
+    }
+
+    /** Slide the view onto a point, letting the smoothing carry it there. */
+    public void focus(float x, float y, float z)
+    {
+        this.targetPos.set(x, y, z);
+    }
+
+    public void setDistance(float distance)
+    {
+        this.distance = MathUtils.clamp(distance, MIN_DISTANCE, MAX_DISTANCE);
+        this.targetDistance = this.distance;
+    }
+
+    public IEntity getEntity()
+    {
+        return this.entity;
+    }
+
+    public void reset()
+    {
+        this.setDistance(2.25F);
+        this.setPosition(0, 1, 0);
+        this.setRotation(0, 0);
+    }
+
+    public boolean isDragging()
+    {
+        return this.dragging != 0;
+    }
+
+    public boolean isDraggingPosition()
+    {
+        return this.dragging == 2;
+    }
+
+    @Override
+    public boolean subMouseClicked(UIContext context)
+    {
+        if (!this.isDragging() && this.area.isInside(context) && (context.mouseButton == 0 || context.mouseButton == 2))
+        {
+            this.dragging = Window.isShiftPressed() || context.mouseButton == 2 ? 2 : 1;
+            this.lastX = context.mouseX;
+            this.lastY = context.mouseY;
+
+            this.cachedPos.set(this.targetPos);
+            this.cachedCamera.copy(this.camera);
+            this.plane.set(0, 0, 1);
+            this.rotateVector(this.plane);
+
+            this.cachedPlaneIntersection = this.calculateOnPlane(context);
+        }
+
+        return false;
+    }
+
+    /** The wheel closes in by a share of the distance, so it is as fine up close as it is far out. */
+    @Override
+    public boolean subMouseScrolled(UIContext context)
+    {
+        if (this.area.isInside(context) && !this.isDragging() && context.mouseWheel != 0)
+        {
+            float step = Window.isCtrlPressed() ? ZOOM_STEP_FAST : ZOOM_STEP;
+            float factor = (float) Math.pow(1F - step, context.mouseWheel);
+
+            this.targetDistance = MathUtils.clamp(this.targetDistance * factor, MIN_DISTANCE, MAX_DISTANCE);
+
+            return true;
+        }
+
+        return super.subMouseScrolled(context);
+    }
+
+    @Override
+    public boolean subMouseReleased(UIContext context)
+    {
+        this.dragging = 0;
+
+        return super.subMouseReleased(context);
+    }
+
+    @Override
+    public void render(UIContext context)
+    {
+        this.updateLogic(context);
+
+        context.batcher.clip(this.area, context);
+        this.renderModel(context);
+        context.batcher.unclip(context);
+
+        super.render(context);
+    }
+
+    /**
+     * What is drawn walks towards what the input has set, by the share of the way a frame is
+     * worth. With the smoothing turned off it simply is what the input set.
+     */
+    private void applySmoothing()
+    {
+        float smoothness = BBSSettings.editorCameraSmoothness.get();
+
+        if (smoothness <= 0F)
+        {
+            this.camera.rotation.x = this.targetRotation.x;
+            this.camera.rotation.y = this.targetRotation.y;
+            this.pos.set(this.targetPos);
+            this.distance = this.targetDistance;
+
+            return;
+        }
+
+        float dt = Minecraft.getInstance().getDeltaTracker().getGameTimeDeltaTicks();
+
+        /* Same formula as BBS 2.3.1's OrbitCamera#applySmoothing: the setting is the share of
+         * the remaining distance left after one tick, raised to the elapsed ticks so the ease
+         * does not depend on the frame rate. A literal 0F froze every preview at its reset
+         * pose, because the rendered state chased the target by exactly nothing. */
+        float factor = MathUtils.clamp(1F - (float) Math.pow(Math.min(smoothness, 0.99F), dt), 0F, 1F);
+
+        if (this.smoothingLogs < 3 || (Boolean.getBoolean("bbs.debug") && (this.smoothingLogs % 100) == 0))
+        {
+            this.smoothingLogs++;
+
+            LOGGER.info("[BBS-CAM] model preview smoothing dt={} s={} factor={}", dt, smoothness, factor);
+        }
+
+        this.camera.rotation.x = Lerps.lerp(this.camera.rotation.x, this.targetRotation.x, factor);
+        this.camera.rotation.y = Lerps.lerp(this.camera.rotation.y, this.targetRotation.y, factor);
+        this.pos.lerp(this.targetPos, factor);
+        this.distance = Lerps.lerp(this.distance, this.targetDistance, factor);
+    }
+
+    private void updateLogic(UIContext context)
+    {
+        this.applySmoothing();
+
+        long tick = context.getTick();
+        long i = tick - this.tick;
+
+        if (i > 10)
+        {
+            i = 10;
+        }
+
+        while (i > 0)
+        {
+            this.update();
+            i --;
+        }
+
+        this.tick = tick;
+    }
+
+    /**
+     * Update logic
+     */
+    protected void update()
+    {
+        this.timer += 1;
+        this.entity.setAge(this.timer);
+    }
+
+    /**
+     * GUI phase: record this panel's 3D preview, then process viewport input.
+     *
+     * <p>The camera is set up first (the projection must describe the panel's aspect, and the orbit
+     * input has already been applied this frame); grid and model are then queued as
+     * picture-in-picture states, which the picture graph draws with their own texture and their own
+     * camera projection. An immediately opened pass would land before the whole GUI in 26.3 and be
+     * painted over by the panel.</p>
+     */
+    private void renderModel(UIContext context)
+    {
+        /* 26.3: the depth test is not a switch any more, it lives in the pipeline of every draw. The
+         * model's own draw carries it (GREATER_THAN_OR_EQUAL, because 26.3 computes depth reversed);
+         * the grid brings its own. A switch here could not reach either. */
+
+        if (this.area.w <= 0 || this.area.h <= 0)
+        {
+            this.processInputs(context);
+
+            return;
+        }
+
+        this.setupPosition();
+        this.setupViewport(context);
+
+        PoseStack stack = context.render.batcher.pose();
+
+        /* Cache the global stuff */
+        MatrixStackUtils.cacheMatrices();
+
+        /* Reversed, because the pipeline above tests GREATER_THAN_OR_EQUAL while camera.projection
+         * still carries the old OpenGL form — see Projektion#setzenUndUmkehren. Without it the farther
+         * face wins. */
+        mchorse.bbs_mod.graphics.Projektion.setzenUndUmkehren(this.camera.projection, com.mojang.blaze3d.ProjectionType.ORTHOGRAPHIC);
+        InverseView.set(new Matrix3f(this.camera.view).invert());
+
+        /* The light turns with the orbit camera — as in 1.21.1; the evidence lives at UiLicht#ansicht. */
+        mchorse.bbs_mod.graphics.UiLicht.ansicht(new Matrix3f(this.camera.view));
+
+        /* Rendering begins... */
+        stack.pushPose();
+        MatrixStackUtils.multiply(stack, this.camera.view);
+        stack.translate(-this.camera.position.x, -this.camera.position.y, -this.camera.position.z);
+        MatrixStackUtils.multiply(stack, this.transform);
+
+        /* 26.3: the two light directions are fixed presets now (Lighting.Entry); there is no public
+         * way left to set a custom pair. LEVEL is vanilla's own choice for exactly this case, so the
+         * light stands still instead of turning with the camera. */
+        Minecraft mc = Minecraft.getInstance();
+
+        mc.gameRenderer.lighting().setupFor(Lighting.Entry.LEVEL);
+
+        /* The collector has to wrap the whole scene: the form walk submits orders into it, and without
+         * this bracket nobody executes them (a silent black rectangle, no error, no log). The grid
+         * draws into the same scene and needs the same collector. */
+        mchorse.bbs_mod.forms.FormSammler.mitEigenemSammler(() ->
+        {
+            if (this.grid)
+            {
+                this.renderGrid(context);
+            }
+
+            this.renderUserModel(context);
+        });
+
+        mc.gameRenderer.lighting().setupFor(Lighting.Entry.ITEMS_FLAT);
+
+        stack.popPose();
+
+        /* Release the rectangle announced by setupViewport: it is per-pass state, and a stale one
+         * would be inherited by every later mesh drawn this frame. */
+        mchorse.bbs_mod.graphics.Zeichenbereich.freigeben();
+
+        MatrixStackUtils.restoreMatrices();
+
+        this.processInputs(context);
+    }
+    /**
+     * Build the per-vertex {@link PoseStack} pre-loaded with the camera model-view
+     * ({@code camera.view (rotation) * translate(-position) * transform}). The cubic geometry
+     * (CubicCubeRenderer) transforms its model-space vertices by this stack, so positions end up in
+     * VIEW space; the preview capture bracket kept the global model-view identity and supplies
+     * only the perspective projection. This matches vanilla world entity rendering (camera baked into the
+     * per-vertex position matrix, ModelViewMat ~identity) and the old 1.21.1 BBS recipe. Subclasses must
+     * use this for the {@code FormRenderingContext} stack instead of a fresh identity {@code PoseStack}.
+     */
+    protected PoseStack createCameraStack()
+    {
+        PoseStack stack = new PoseStack();
+
+        MatrixStackUtils.scale(stack, this.camera.view);
+        stack.translate(-this.camera.position.x, -this.camera.position.y, -this.camera.position.z);
+        MatrixStackUtils.scale(stack, this.transform);
+
+        return stack;
+    }
+
+    protected void processInputs(UIContext context)
+    {
+        int mouseX = context.mouseX;
+        int mouseY = context.mouseY;
+
+        if (this.isDragging())
+        {
+            if (this.isDraggingPosition())
+            {
+                if (this.lastX != context.mouseX || this.lastY != context.mouseY)
+                {
+                    Vector3d newPoint = this.calculateOnPlane(context);
+
+                    this.targetPos.set(this.cachedPos);
+                    this.targetPos.sub((float) newPoint.x, (float) newPoint.y, (float) newPoint.z);
+                    this.targetPos.add((float) this.cachedPlaneIntersection.x, (float) this.cachedPlaneIntersection.y, (float) this.cachedPlaneIntersection.z);
+
+                    this.lastX = mouseX;
+                    this.lastY = mouseY;
+                }
+            }
+            else
+            {
+                float angle = OrbitCamera.dragAngleSpeed() * 4F;
+
+                this.targetRotation.y += (mouseX - this.lastX) * angle;
+                this.targetRotation.x = MathUtils.clamp(this.targetRotation.x + (mouseY - this.lastY) * angle, -PITCH_LIMIT, PITCH_LIMIT);
+
+                this.lastX = mouseX;
+                this.lastY = mouseY;
+            }
+        }
+    }
+
+    public void setupPosition()
+    {
+        this.camera.position.set(this.pos);
+
+        vec.set(0, 0, -this.distance);
+        this.rotateVector(vec);
+
+        this.camera.position.x += vec.x;
+        this.camera.position.y += vec.y;
+        this.camera.position.z += vec.z;
+    }
+
+    private Vector3d calculateOnPlane(UIContext context)
+    {
+        Vector3d vector = new Vector3d();
+        Vector3d origin = new Vector3d(this.cachedCamera.position).sub(this.cachedPos);
+        Vector3d destination = new Vector3d(this.cachedCamera.getMouseDirection(context.mouseX, context.mouseY, this.area.x, this.area.y, this.area.w, this.area.h)).mul(this.distance * 2D).add(origin);
+        Intersectiond.intersectLineSegmentPlane(origin.x, origin.y, origin.z, destination.x, destination.y, destination.z, this.plane.x, this.plane.y, this.plane.z, 0, vector);
+
+        return vector;
+    }
+
+    private void rotateVector(Vector3d vec)
+    {
+        mat.identity().rotateX(this.camera.rotation.x);
+        mat.transform(vec);
+        mat.identity().rotateY(MathUtils.PI - this.camera.rotation.y);
+        mat.transform(vec);
+    }
+
+    protected void setupViewport(UIContext context)
+    {
+        /* TODO(1.21.11 render): GL11.glClear(GL_DEPTH_BUFFER_BIT) + RenderSystem.viewport(...) disabled.
+         * Depth clear and viewport scoping must go through the new framebuffer/RenderPass model; the
+         * per-element scissor/viewport rect (vx/vy/vw/vh below) is still computed for when that lands. */
+        Minecraft mc = Minecraft.getInstance();
+
+        /* Measure against the REAL window, not the film/video framebuffer. This preview renders in the
+         * world phase (BBSRendering.renderingWorld == true); if the film system also has customSize set
+         * (an open camera/replay/action editor), Window.getWidth()/getHeight() are mixin-overridden to the
+         * VIDEO resolution (canReplaceFramebuffer() == customSize && renderingWorld) — which would size this
+         * UI panel's FBO to the video resolution instead of its on-screen pixels. Clear renderingWorld for
+         * the measurement so the Window getters report the real screen size (pre-world-phase behaviour). */
+        boolean prevRenderingWorld = BBSRendering.renderingWorld;
+        BBSRendering.renderingWorld = false;
+
+        int vw;
+        int vh;
+
+        try
+        {
+            float rx = (float) Math.round(mc.getWindow().getWidth() / (double) context.menu.width);
+            float ry = (float) Math.round(mc.getWindow().getHeight() / (double) context.menu.height);
+
+            int vx = (int) (this.area.x * rx);
+            int vy = (int) (mc.getWindow().getHeight() - (this.area.y + this.area.h) * ry);
+
+            vw = (int) (this.area.w * rx);
+            vh = (int) (this.area.h * ry);
+
+            /* The rect is per-pass state now (no global viewport any more): announce it here and
+             * release it at the end of renderModel. */
+            mchorse.bbs_mod.graphics.Zeichenbereich.setzen(vx, vy, vw, vh);
+        }
+        finally
+        {
+            BBSRendering.renderingWorld = prevRenderingWorld;
+        }
+
+        this.viewportW = vw;
+        this.viewportH = vh;
+
+        this.camera.updatePerspectiveProjection(vw, vh);
+        this.camera.updateView();
+    }
+
+    /**
+     * Draw your model here
+     */
+    protected abstract void renderUserModel(UIContext context);
+
+    /**
+     * Render block of grass under the model (which signify where
+     * located the ground below the model)
+     */
+    protected void renderGrid(UIContext context)
+    {
+        Matrix4f matrix4f = new Matrix4f(context.batcher.pose().last().pose());
+
+        /* A picture-in-picture state gets its own texture WITH its own projection from the
+         * picture graph; queueing it through the batcher was not enough (the geometry arrived
+         * but was drawn with the GUI projection instead of this preview's camera projection,
+         * both attempts measured in the reference, task 96). */
+        if (GITTER_UEBER_BILD_IM_BILD)
+        {
+            net.minecraft.client.gui.navigation.ScreenRectangle gitterFlaeche =
+                mchorse.bbs_mod.ui.framework.UISkala.nachMinecraft(this.area);
+
+            context.batcher.bildImBild(new VorschauGitterZustand(
+                /* Projection and view travel SEPARATELY: the drawer needs both, depending on
+                 * whether it pushes the projection into the pass or divides by w itself. The
+                 * pose already carries the camera view and the camera-position translation
+                 * (see renderModel). */
+                new Matrix4f(this.camera.projection),
+                new Matrix4f(matrix4f),
+                gitterFlaeche.left(), gitterFlaeche.top(), gitterFlaeche.right(), gitterFlaeche.bottom(),
+                gitterFlaeche,
+                gitterFlaeche));
+        }
+    }
+}

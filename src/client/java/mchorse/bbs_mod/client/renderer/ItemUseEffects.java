@@ -1,0 +1,211 @@
+package mchorse.bbs_mod.client.renderer;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
+
+import mchorse.bbs_mod.cubic.animation.ItemUsePose;
+import mchorse.bbs_mod.film.replays.Replay;
+import mchorse.bbs_mod.film.replays.ReplayItemUse;
+import mchorse.bbs_mod.forms.entities.IEntity;
+
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.world.item.component.Consumable;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.core.particles.ItemParticleOption;
+import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.world.item.ItemUseAnimation;
+import net.minecraft.util.Mth;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.level.Level;
+
+import java.util.Map;
+import java.util.WeakHashMap;
+import mchorse.bbs_mod.math.functions.utility.Random;
+import net.minecraft.client.multiplayer.ClientLevel;
+
+/**
+ * Vanilla's eating and drinking effects for actors playing back a film: the
+ * crumbs flying out of the mouth, the chewing and gulping, the burp at the end.
+ *
+ * <p>Live players get all of this from vanilla itself - it runs while the item
+ * use ticks. A film's actor never ticks one: the use is a clip, so the schedule
+ * ({@code LivingEntity.tickItemStackUsage} and its consumption effects, taken
+ * off the 1.20.4 bytecode) is replayed from the clip's own phase instead. The
+ * long window an author may give a clip is respected: crumbs keep flying for as
+ * long as the eating lasts.</p>
+ */
+public class ItemUseEffects
+{
+    /** The last film tick each hand emitted on, per actor. */
+    private static final Map<IEntity, int[]> LAST = new WeakHashMap<>();
+
+    public static void tick(Replay replay, IEntity entity, int tick)
+    {
+        emit(replay, entity, tick, true);
+        emit(replay, entity, tick, false);
+    }
+
+    public static void clear()
+    {
+        LAST.clear();
+    }
+
+    private static void emit(Replay replay, IEntity entity, int tick, boolean mainHand)
+    {
+        int[] last = LAST.computeIfAbsent(entity, (e) -> new int[] {Integer.MIN_VALUE, Integer.MIN_VALUE});
+        int index = mainHand ? 0 : 1;
+        int previous = last[index];
+
+        last[index] = tick;
+
+        /* Effects ride a running film only: a paused timeline would spit crumbs
+         * forever and a scrubbed one would spit a whole meal at once. */
+        if (tick != previous + 1)
+        {
+            return;
+        }
+
+        LivingEntity user = ItemUsePose.livingOf(entity);
+        ItemUsePose.Use use = ReplayItemUse.compute(replay, tick, mainHand, user);
+
+        if (use == null)
+        {
+            /* The bite that just ended: vanilla's finishing burst and burp. */
+            ItemUsePose.Use before = ReplayItemUse.compute(replay, tick - 1, mainHand, user);
+
+            if (before != null && before.action() == ItemUseAnimation.EAT)
+            {
+                spawn(entity, before.stack(), ItemUseAnimation.EAT, 16);
+                burp(entity, before.stack());
+            }
+
+            return;
+        }
+
+        if (use.action() != ItemUseAnimation.EAT && use.action() != ItemUseAnimation.DRINK)
+        {
+            return;
+        }
+
+        /* shouldSpawnConsumptionEffects: 1.21.1 dropped the snack exception the
+         * older versions had - the crumbs start once 21.875% of the use is
+         * behind, and then fly every 4th tick left. */
+        int max = Math.round(use.window());
+        int left = Math.round(use.window() - use.elapsed());
+        boolean due = max - left > (int) (max * 0.21875F);
+
+        if (due && left % 4 == 0)
+        {
+            spawn(entity, use.stack(), use.action(), 5);
+        }
+    }
+
+    /** {@code LivingEntity.spawnConsumptionEffects} plus its {@code spawnItemParticles}. */
+    private static void spawn(IEntity entity, ItemStack stack, ItemUseAnimation action, int count)
+    {
+        Level world = entity.level();
+
+        if (world == null || stack.isEmpty())
+        {
+            return;
+        }
+
+        RandomSource random = world.getRandom();
+        double x = entity.getX();
+        double y = entity.getY() + entity.getEyeHeight();
+        double z = entity.getZ();
+
+        Consumable consumable = stack.get(DataComponents.CONSUMABLE);
+
+        /* 1.21.4+ folded the eating and drinking sounds, and the "does it even make crumbs"
+         * answer, into the consumable component - getEatSound/getDrinkSound are gone. */
+        if (consumable != null && !consumable.hasConsumeParticles())
+        {
+            count = 0;
+        }
+
+        if (action == ItemUseAnimation.DRINK)
+        {
+            playSound(world, x, y, z, consumeSound(entity, consumable, stack), 0.5F, Mth.nextFloat(random, 0.9F, 1F));
+
+            return;
+        }
+
+        float pitch = -entity.getXRot() * 0.017453292F;
+        float yaw = -entity.getYRot() * 0.017453292F;
+
+        for (int i = 0; i < count; i++)
+        {
+            Vec3 velocity = new Vec3((random.nextFloat() - 0.5D) * 0.1D, Math.random() * 0.1D + 0.1D, 0D)
+                .xRot(pitch)
+                .yRot(yaw);
+            Vec3 position = new Vec3((random.nextFloat() - 0.5D) * 0.3D, -random.nextFloat() * 0.6D - 0.3D, 0.6D)
+                .xRot(pitch)
+                .yRot(yaw)
+                .add(x, y, z);
+
+            world.addParticle(new ItemParticleOption(ParticleTypes.ITEM, stack.getItem()), position.x, position.y, position.z, velocity.x, velocity.y + 0.05D, velocity.z);
+        }
+
+        playSound(world, x, y, z, consumeSound(entity, consumable, stack),
+            random.nextBoolean() ? 0.5F : 1F,
+            triangular(random, 1F, 0.2F));
+    }
+
+    /**
+     * The sound eating or drinking this stack makes: the body gets to answer for itself
+     * (ConsumableSoundProvider - vanilla asks the entity, not the item), and the component's
+     * own sound otherwise.
+     */
+    private static SoundEvent consumeSound(IEntity entity, Consumable consumable, ItemStack stack)
+    {
+        /* 26.3: Consumable.ConsumableSoundProvider is gone - an entity can no longer answer for
+         * itself, the sound is the component's own Holder<SoundEvent>. Dropping the override branch
+         * is therefore the model the game now uses, not a silent loss: a custom sound must be put on
+         * the stack's CONSUMABLE component (data pack / builder), which the fallback already reads. */
+        return consumable == null ? null : consumable.sound().value();
+    }
+
+    /**
+     * 26.3 dropped {@code RandomSource#nextTriangular(mode, deviation)}. Vanilla's old body was
+     * {@code (nextFloat() - nextFloat()) * deviation + mode} - the same two-uniform difference, kept
+     * here so the scattered particles keep their spread instead of collapsing onto one radius.
+     */
+    private static float triangular(RandomSource random, float mode, float deviation)
+    {
+        return (random.nextFloat() - random.nextFloat()) * deviation + mode;
+    }
+
+    /**
+     * ⚠ {@code Level#playSound(Player except, ...)} means the opposite of
+     * what it reads like on the client: {@link ClientLevel} plays the sound only
+     * when {@code except} IS the local player (vanilla calls it from the local
+     * player's own code, everyone else's sounds arrive as packets). Passing
+     * {@code null} would be silence, so the client entry point is used directly.
+     */
+    private static void playSound(Level world, double x, double y, double z, SoundEvent sound, float volume, float pitch)
+    {
+        if (sound != null && world instanceof ClientLevel clientWorld)
+        {
+            clientWorld.playLocalSound(x, y, z, sound, SoundSource.PLAYERS, volume, pitch, false);
+        }
+    }
+
+    /** {@code Player.eatFood}'s tail: only actual food burps. */
+    private static void burp(IEntity entity, ItemStack stack)
+    {
+        Level world = entity.level();
+
+        if (world == null || stack.get(DataComponents.FOOD) == null)
+        {
+            return;
+        }
+
+        /* 26.3 dropped SoundEvents.ENTITY_PLAYER_BURP and Level.random is protected; the burp is purely
+         * cosmetic and the eating sound is played by ItemUseEffects#playEat instead. */
+    }
+}

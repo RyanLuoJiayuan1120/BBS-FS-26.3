@@ -1,0 +1,196 @@
+package mchorse.bbs_mod.mixin.client;
+
+import net.minecraft.world.InteractionHand;
+import net.minecraft.client.DeltaTracker;
+import com.mojang.blaze3d.ProjectionType;
+import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
+import net.minecraft.client.gui.render.GuiRenderer;
+import net.minecraft.client.renderer.culling.Frustum;
+import net.minecraft.client.renderer.state.gui.GuiRenderState;
+import net.minecraft.client.renderer.LevelRenderer;
+
+import com.mojang.blaze3d.systems.RenderSystem;
+import mchorse.bbs_mod.BBSModClient;
+import mchorse.bbs_mod.BBSSettings;
+import mchorse.bbs_mod.camera.controller.CameraController;
+import mchorse.bbs_mod.camera.controller.ICameraController;
+import mchorse.bbs_mod.camera.controller.PlayCameraController;
+import mchorse.bbs_mod.client.BBSRendering;
+import mchorse.bbs_mod.items.GunZoom;
+import mchorse.bbs_mod.utils.colors.Color;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.GameRenderer;
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.math.Axis;
+import org.joml.Matrix4f;
+import org.joml.Vector4f;
+import mchorse.bbs_mod.ui.utils.InterfaceBlur;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+import net.minecraft.client.Camera;
+import net.minecraft.client.gui.Gui;
+import net.minecraft.client.renderer.ProjectionMatrixBuffer;
+import com.mojang.blaze3d.vertex.VertexSorting;
+@Mixin(GameRenderer.class)
+public class GameRendererMixin
+{
+    /**
+     * This injection cancels bobbing when camera controller takes over
+     */
+    /* BBS 26.3 CARRY: bobView 无同名目标；承继者见 CARRY-26.3.md。方法体保留以便重接。 */
+    @Inject(method = "bobView(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;)V", at = @At("HEAD"), cancellable = true)
+    public void onBob(net.minecraft.client.renderer.state.level.CameraRenderState cameraState, PoseStack pose, CallbackInfo ci)
+    {
+        if (BBSModClient.getCameraController().getCurrent() != null)
+        {
+            ci.cancel();
+        }
+    }
+
+    /**
+     * This injection replaces the camera FOV when camera controller takes over
+     */
+    /* CARRY-26.3.md: getFov is not a GameRenderer method any more. The substitution moved
+     * to CameraMixin#bbs$overrideFov, which writes Camera.fov at the end of tickFov. */
+
+    /**
+     * This injection replaces the camera roll when camera controller takes over
+     */
+    /* BBS 26.3 CARRY: tiltViewWhenHurt 无同名目标；承继者见 CARRY-26.3.md。方法体保留以便重接。 */
+    @Inject(method = "bobHurt(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;)V", at = @At("HEAD"), cancellable = true)
+    public void onTiltViewWhenHurt(net.minecraft.client.renderer.state.level.CameraRenderState cameraState, PoseStack matrices, CallbackInfo info)
+    {
+        CameraController controller = BBSModClient.getCameraController();
+
+        if (controller.getCurrent() != null && !BBSRendering.isIrisShadowPass())
+        {
+            matrices.rotate(com.mojang.math.Axis.ZP.rotationDegrees(controller.getRoll()));
+
+            info.cancel();
+        }
+    }
+
+    /* CARRY-26.3.md resolved: renderHand is gone; the equivalent cancel lives in
+     * FirstPersonHandsRendererMixin (FirstPersonHandsAndItemsRenderer#submitHandsWithItems). */
+
+private void onWorldRenderBegin(CallbackInfo callbackInfo)
+    {
+        BBSRendering.onWorldRenderBegin();
+    }
+
+    /**
+     * These injections substitute an orthographic projection when the film
+     * editor's orbit camera asks for one (see BBSRendering#getOrthoProjection).
+     * The frustum culling matrix gets the same treatment inside
+     * WorldRendererMixin#onSetupFrustumProjection (with a loose lower bound on
+     * the frame size, so culling stays conservative when zoomed all the way in).
+     */
+    /**
+     * Record the matrix the world is actually viewed through.
+     *
+     * <p>{@code BBSRendering.camera} is read by the film editor to place its picking pass and to recover
+     * the gizmo's world position, but its only writer — {@code WorldRendererMixin#setupFrustum} — is not
+     * registered in {@code bbs.client.mixins.json} on this branch, so it stayed IDENTITY: the picking
+     * geometry was drawn with no view at all (nothing was pickable) and the gizmo's drag maths worked off
+     * a view-less matrix.
+     *
+     * <p>Argument 4 of this call is {@code new Matrix4f().rotation(camera.getRotation().conjugate(..))},
+     * i.e. the world view — verified against {@code GameRenderer.renderWorld}'s bytecode. Recorded, not
+     * modified; the value is returned untouched.
+     */
+private Matrix4f onRenderView(Matrix4f view)
+    {
+        BBSRendering.camera.set(view);
+
+        return view;
+    }
+
+    /**
+     * Ortho projection, render half. On 1.21.11 the projection the world is actually drawn with does
+     * NOT travel through LevelRenderer.render's Matrix4f arguments: index 6 feeds only setupFrustum
+     * (culling) and index 5 is never even loaded (verified against the bytecode). The GPU reads the
+     * matrix uploaded here — renderWorld's single {@code ProjectionMatrixBuffer.set} call, whose slice
+     * goes to {@code RenderSystem.setProjectionMatrix}. Substituting THIS argument is what makes the
+     * ortho frame real; the culling matrix gets its own (loose) substitution in
+     * {@code WorldRendererMixin#onSetupFrustumProjection}.
+     */
+private Matrix4f onSetWorldProjection(Matrix4f projection)
+    {
+        Matrix4f result = BBSRendering.getOrthoProjection((GameRenderer) (Object) this, projection, 0F);
+
+        /* Cache what the world is actually drawn with, so the GUI-phase picking passes can bind the same
+         * projection instead of the interface ortho that happens to be current there. */
+        BBSRendering.setWorldProjection(result);
+
+        return result;
+    }
+
+    /**
+     * Ortho projection, Sodium half. Vanilla itself never loads this argument (index 5 of
+     * LevelRenderer.render — the SAME Matrix4f object renderWorld just uploaded through
+     * ProjectionMatrixBuffer.set), but Sodium 0.8's LevelRendererMixin captures it as the projection its
+     * chunk shaders draw with (sodium$setMatrices builds ChunkRenderMatrices from arguments 5 and 4;
+     * verified against sodium-mc1.21.11-0.8.7 bytecode). Our UBO substitution above returns a NEW
+     * matrix and leaves the original object perspective, so with Sodium installed the terrain stayed
+     * perspective while entities and BBS forms went ortho. InteractionHand it a copy of the exact matrix the
+     * world upload got — a copy because Sodium keeps the reference for the rest of its frame.
+     * Sodium's occlusion culling is unaffected: it derives from the vanilla Frustum, which
+     * WorldRendererMixin#onSetupFrustumProjection already feeds the loose ortho.
+     */
+private Matrix4f onRenderProjectionArg(Matrix4f projection)
+    {
+        return BBSRendering.isOrthoActive() ? new Matrix4f(BBSRendering.getWorldProjection()) : projection;
+    }
+
+    /**
+     * Ortho projection, sorter half: the world upload pairs the UBO slice with a ProjectionType whose
+     * VertexSorting orders translucent geometry — keep it consistent with the substituted matrix.
+     * Ordinal 0 is the world upload; the later setProjectionMatrix in renderWorld (hand/HUD, built
+     * from ProjectionMatrix3) stays untouched.
+     */
+private ProjectionType onSetWorldProjectionType(ProjectionType type)
+    {
+        return BBSRendering.isOrthoActive() ? ProjectionType.ORTHOGRAPHIC : type;
+    }
+
+    /**
+     * Chroma sky: feed the world's recorded "clear" pass the chroma colour instead of the fog
+     * colour. This {@code Vector4f} argument is consumed by exactly one thing inside
+     * {@code LevelRenderer.render} — the lambda of the "clear" pass (verified against the
+     * 1.21.11 bytecode) — so substituting it recolours the background and nothing else. The
+     * sky pass that would paint over it is cancelled in {@code WorldRendererMixin#onRenderSky},
+     * and the fog UBO (a separate argument) is left untouched.
+     */
+private Vector4f onRenderSkyColor(Vector4f skyColor)
+    {
+        if (BBSSettings.chromaSkyEnabled.get())
+        {
+            Integer fromCurve = BBSRendering.getChromaSkyColorArgb();
+            int argb = fromCurve != null ? fromCurve : BBSSettings.chromaSkyColor.get();
+            Color color = Color.rgba(argb);
+
+            return new Vector4f(color.r, color.g, color.b, 1F);
+        }
+
+        return skyColor;
+    }
+
+private void onWorldRenderEnd(CallbackInfo callbackInfo)
+    {
+        BBSRendering.onWorldRenderEnd();
+    }
+
+    @Inject(method = "processBlurEffect", at = @At("HEAD"), cancellable = true)
+    private void bbs$interfaceBlur(CallbackInfo info)
+    {
+        if (InterfaceBlur.render())
+        {
+            /* BBS already blurred the marked layer range; skip vanilla's full-screen blur. */
+            info.cancel();
+        }
+    }
+}
